@@ -1,7 +1,7 @@
 import { useLS } from '../lib/store'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FLAT, FX, PRESETS, buildChain, rateOf } from '../lib/fx'
-import { AUDIO_RE, DailyEntry, dayKey, hiResArt, Lyr, Playlist, Stats, Track, cleanQuery, fetchLyrics, getFile, monthKey, parseName, putFile, renderMp3, saveBlob, stripAuto, uid, ytFetch } from '../lib/media'
+import { AUDIO_RE, DailyEntry, dayKey, hiResArt, Lyr, Playlist, Stats, Track, cleanQuery, fetchLyrics, fetchYtAudioStream, getFile, monthKey, parseName, putFile, renderMp3, saveBlob, stripAuto, uid, ytFetch } from '../lib/media'
 
 declare global { interface Window { YT: any; onYouTubeIframeAPIReady: () => void } }
 export { useLS }
@@ -41,13 +41,14 @@ export function usePlayer(ytKey: string, area: string) {
   const [pickTrack, setPickTrack] = useState<Track | null>(null); const [creating, setCreating] = useState(false)
   const audio = useRef<HTMLAudioElement | null>(null); if (!audio.current && typeof Audio !== 'undefined') { audio.current = new Audio(); audio.current.preload = 'auto'; audio.current.setAttribute('playsinline', '') }
   const ctx = useRef<AudioContext | null>(null); const apply = useRef<((f: FX) => void) | null>(null)
-  const yt = useRef<any>(null); const url = useRef(''); const nextRef = useRef<(auto?: boolean) => unknown>(() => {})
+  const yt = useRef<any>(null); const ytStreamActive = useRef(false); const url = useRef(''); const nextRef = useRef<(auto?: boolean) => unknown>(() => {})
   const fxRef = useRef(fx); fxRef.current = fx; const volRef = useRef(vol); volRef.current = vol
   const queueRef = useRef(queue); queueRef.current = queue; const libRef = useRef(lib); libRef.current = lib
   const keyRef = useRef(ytKey); keyRef.current = ytKey; const areaRef = useRef(area); areaRef.current = area
   const played = useRef(new Set<string>()); const prefetched = useRef('')
   const userPaused = useRef(false); const hiddenAt = useRef(0); const wasPlaying = useRef(false); const switching = useRef(false)
   const cur: Track | undefined = queue[qi]; const isYt = cur?.kind === 'yt'
+  const usesAudioEl = !isYt || ytStreamActive.current
   const curRef = useRef(cur); curRef.current = cur
   const say = (m: string) => { setToast(m); setTimeout(() => setToast(''), 3500) }
 
@@ -61,27 +62,58 @@ export function usePlayer(ytKey: string, area: string) {
 
   useEffect(() => { // audio element events
     const a = audio.current!; const h: Record<string, () => void> = {
-      timeupdate: () => { if (!document.hidden) setTime(a.currentTime) }, durationchange: () => { setDur(isFinite(a.duration) ? a.duration : 0); syncPos() }, loadedmetadata: () => { setDur(isFinite(a.duration) ? a.duration : 0); syncPos() },
-      play: () => { setPlaying(true); setBgNote(''); syncPos() }, pause: () => { setPlaying(false); syncPos(); screenOffPause() }, ratechange: () => syncPos(), seeked: () => syncPos(), ended: () => void nextRef.current(true), error: () => { if (a.src) { say('Could not play this file — skipping'); void nextRef.current(true) } } }
+      timeupdate: () => { if (!document.hidden && (curRef.current?.kind !== 'yt' || ytStreamActive.current)) setTime(a.currentTime) },
+      durationchange: () => { if (curRef.current?.kind !== 'yt' || ytStreamActive.current) { setDur(isFinite(a.duration) ? a.duration : 0); syncPos() } },
+      loadedmetadata: () => { if (curRef.current?.kind !== 'yt' || ytStreamActive.current) { setDur(isFinite(a.duration) ? a.duration : 0); syncPos() } },
+      play: () => { setPlaying(true); setBgNote(''); syncPos() }, pause: () => { setPlaying(false); syncPos(); screenOffPause() },
+      ratechange: () => syncPos(), seeked: () => syncPos(), ended: () => void nextRef.current(true),
+      error: () => { if (a.src) { ytStreamActive.current = false; say('Could not play this file — skipping'); void nextRef.current(true) } }
+    }
     Object.entries(h).forEach(([k, f]) => a.addEventListener(k, f)); return () => Object.entries(h).forEach(([k, f]) => a.removeEventListener(k, f))
   }, [])
 
   const destroyYT = () => { try { yt.current?.destroy?.() } catch { /* already gone */ } yt.current = null }
   // iOS can leave an embedded video cued (not started) when it was not started by a tap. Say how to start it instead of staying silent.
-  const watchStart = (t: Track) => setTimeout(() => { try { const st = yt.current?.getPlayerState?.(); if (curRef.current?.id === t.id && (st === -1 || st === 5)) setBgNote('YouTube is waiting for you to start the video. Tap Resume.') } catch { /* player not ready */ } }, 4000)
+  const watchStart = (t: Track) => setTimeout(() => { try { const st = yt.current?.getPlayerState?.(); if (curRef.current?.id === t.id && !ytStreamActive.current && (st === -1 || st === 5)) setBgNote('YouTube is waiting for you to start the video. Tap Resume.') } catch { /* player not ready */ } }, 4000)
+
+  const fallbackToStream = async (t: Track, errCode: number) => {
+    destroyYT()
+    if (!t.ytId) { setPlaying(false); setYtErr(errCode); return }
+    const streamUrl = await fetchYtAudioStream(t.ytId)
+    if (!streamUrl || curRef.current?.id !== t.id) {
+      setPlaying(false)
+      setYtErr(errCode)
+      return
+    }
+    ytStreamActive.current = true
+    setYtErr(null)
+    const a = audio.current!
+    if (ctx.current) await ctx.current.resume().catch(() => {})
+    a.src = streamUrl
+    setRate(fxRef.current)
+    try {
+      await a.play()
+    } catch {
+      ytStreamActive.current = false
+      setPlaying(false)
+      setYtErr(errCode)
+    }
+  }
+
   const startYT = async (t: Track) => {
-    try { await loadYT() } catch { setYtErr(-1); return }
+    ytStreamActive.current = false
+    try { await loadYT() } catch { await fallbackToStream(t, -1); return }
     if (yt.current?.loadVideoById) { yt.current.loadVideoById(t.ytId); watchStart(t); return }
-    const host = document.getElementById('yt-slot'); if (!host) { setYtErr(-2); return }
+    const host = document.getElementById('yt-slot'); if (!host) { await fallbackToStream(t, -2); return }
     host.innerHTML = ''; const el = document.createElement('div'); host.appendChild(el) // fresh node each time: the API replaces its target element
     yt.current = new window.YT.Player(el, { width: '100%', height: '100%', videoId: t.ytId,
       playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1, enablejsapi: 1, origin: location.origin }, // origin: the embed refuses requests whose origin is not declared (error 153)
       events: {
         onReady: (e: any) => { e.target.setVolume(volRef.current * 100); e.target.setPlaybackRate(ytRate(fxRef.current)); watchStart(t) },
         onStateChange: (e: any) => { if (e.data === 0) void nextRef.current(true); else if (e.data === 1) { setPlaying(true); setBgNote('') } else if (e.data === 2) { setPlaying(false); screenOffPause() } },
-        onError: (e: any) => { setPlaying(false); destroyYT(); setYtErr(e.data) } } })
+        onError: (e: any) => { void fallbackToStream(t, e.data) } } })
   }
-  useEffect(() => { if (!isYt) return; const iv = setInterval(() => { if (document.hidden) return; const p = yt.current; if (p?.getCurrentTime) { setTime(p.getCurrentTime()); setDur(p.getDuration() || 0) } }, 250); return () => clearInterval(iv) }, [isYt])
+  useEffect(() => { if (!isYt) return; const iv = setInterval(() => { if (document.hidden || ytStreamActive.current) return; const p = yt.current; if (p?.getCurrentTime) { setTime(p.getCurrentTime()); setDur(p.getDuration() || 0) } }, 250); return () => clearInterval(iv) }, [isYt])
   useEffect(() => { if (ytErr == null || queue.length < 2) return; const t = setTimeout(() => void nextRef.current(), 5000); return () => clearTimeout(t) }, [ytErr, queue.length])
 
   const resolveYt = async (t: Track): Promise<string> => { // starter tracks carry only a title/artist: find the YouTube video once, then remember it
@@ -93,6 +125,7 @@ export function usePlayer(ytKey: string, area: string) {
   const start = async (t0: Track) => {
     let t = t0
     if (t.kind === 'yt' && !t.ytId) { const id = await resolveYt(t); if (!id) { say('Couldn’t find this song on YouTube'); return } t = { ...t, ytId: id }; const done = t; setQueue((q) => q.map((x) => (x.id === done.id ? done : x))) }
+    ytStreamActive.current = false
     played.current.add(t.id); userPaused.current = false; switching.current = true; setTimeout(() => (switching.current = false), 1500); setBgNote(''); setRecent([stripAuto(t), ...recent.filter((r) => r.id !== t.id)].slice(0, 30)); setTime(0); setDur(0); setYtErr(null)
     if (t.kind === 'local') {
       try { yt.current?.pauseVideo?.() } catch { /* ignore */ }
@@ -105,10 +138,10 @@ export function usePlayer(ytKey: string, area: string) {
   const play = (list: Track[], i: number) => { if (!list[i]) return; setQueue(list); setQi(i); void start(list[i]) }
   const toggle = () => {
     if (!cur) return
-    if (isYt) { userPaused.current = playing; setBgNote(''); playing ? yt.current?.pauseVideo?.() : yt.current?.playVideo?.() }
-    else { const a = audio.current!; userPaused.current = !a.paused; setBgNote(''); a.paused ? void a.play().catch(() => {}) : a.pause() }
+    if (usesAudioEl) { const a = audio.current!; userPaused.current = !a.paused; setBgNote(''); a.paused ? void a.play().catch(() => {}) : a.pause() }
+    else { userPaused.current = playing; setBgNote(''); playing ? yt.current?.pauseVideo?.() : yt.current?.playVideo?.() }
   }
-  const seek = (v: number) => { if (!cur) return; if (isYt) yt.current?.seekTo?.(v, true); else audio.current!.currentTime = v; setTime(v) }
+  const seek = (v: number) => { if (!cur) return; if (usesAudioEl) audio.current!.currentTime = v; else yt.current?.seekTo?.(v, true); setTime(v) }
 
   // ---- smart autoplay: similar songs when the queue runs out ----
   const related = async (t: Track): Promise<Track[]> => {
@@ -143,7 +176,7 @@ export function usePlayer(ytKey: string, area: string) {
   }, [Math.floor(time / 3), autoplay, qi, queue.length])
   useEffect(() => { try { (audio.current as any)?.setSinkId?.(sink); (ctx.current as any)?.setSinkId?.(sink) } catch { /* unsupported */ } }, [sink])
   const pickOutput = () => { const a = audio.current as any; if (a?.webkitShowPlaybackTargetPicker) a.webkitShowPlaybackTargetPicker(); else if (a?.remote?.prompt) void a.remote.prompt().catch(() => {}); else say('Audio output follows your device’s system setting') }
-  const prev = () => { const pos = isYt ? yt.current?.getCurrentTime?.() ?? time : audio.current!.currentTime; if (pos > 3) return seek(0); const n = (qi - 1 + queue.length) % queue.length; setQi(n); void start(queue[n]) }
+  const prev = () => { const pos = usesAudioEl ? audio.current!.currentTime : (yt.current?.getCurrentTime?.() ?? time); if (pos > 3) return seek(0); const n = (qi - 1 + queue.length) % queue.length; setQi(n); void start(queue[n]) }
   const enqueue = (t: Track, atNext = false) => {
     if (!queue.length) return play([stripAuto(t)], 0)
     const q = [...queue]; q.splice(atNext ? qi + 1 : q.length, 0, stripAuto(t)); setQueue(q); say(atNext ? 'Playing next' : 'Added to queue')
@@ -210,25 +243,25 @@ export function usePlayer(ytKey: string, area: string) {
   const loadLyr = useCallback(async () => { if (!cur) return setLyr(null); const id = cur.id; setLyr('loading'); const r = await fetchLyrics(cur); if (queueRef.current[qi]?.id === id) setLyr(r) }, [cur?.id])
   useEffect(() => { void loadLyr() }, [loadLyr])
   // ---- screen-off recovery: a pause right after the screen turned off that the user didn't ask for → try once, then explain ----
-  const screenOffNote = (c: Track) => c.kind === 'yt' ? 'YouTube paused playback when the screen turned off. Your phone’s browser doesn’t let embedded YouTube keep playing while locked — tap Resume to continue.' : 'Playback paused when the screen turned off. Tap Resume to continue.'
-  const live = (c?: Track) => (c?.kind === 'yt' ? yt.current?.getPlayerState?.() === 1 : !!c && !audio.current!.paused)
+  const screenOffNote = (c: Track) => c.kind === 'yt' && !ytStreamActive.current ? 'YouTube paused playback when the screen turned off. Your phone’s browser doesn’t let embedded YouTube keep playing while locked — tap Resume to continue.' : 'Playback paused when the screen turned off. Tap Resume to continue.'
+  const live = (c?: Track) => (c?.kind === 'yt' && !ytStreamActive.current ? yt.current?.getPlayerState?.() === 1 : !!c && !audio.current!.paused)
   const screenOffPause = () => {
     const c = curRef.current; if (!c || userPaused.current || switching.current || !document.hidden || Date.now() - hiddenAt.current > 2000) return
-    setTimeout(() => { try { if (c.kind === 'yt') yt.current?.playVideo?.(); else if (!audio.current!.ended) void audio.current!.play().catch(() => {}) } catch { /* blocked by the browser */ }
+    setTimeout(() => { try { if (c.kind === 'yt' && !ytStreamActive.current) yt.current?.playVideo?.(); else if (!audio.current!.ended) void audio.current!.play().catch(() => {}) } catch { /* blocked by the browser */ }
       setTimeout(() => { if (curRef.current?.id === c.id && !live(c)) setBgNote(screenOffNote(c)) }, 1200) }, 250)
   }
   // ---- lock screen / notification shade / headset keys (Media Session API) ----
   const syncPos = () => { // lets the OS scrubber advance on its own; only called on play/pause/seek/rate changes (no polling)
     const ms = 'mediaSession' in navigator ? navigator.mediaSession : null; const c = curRef.current; if (!ms || !c) return
     try {
-      const yk = c.kind === 'yt', a = audio.current!, p = yt.current
+      const yk = c.kind === 'yt' && !ytStreamActive.current, a = audio.current!, p = yt.current
       const duration = yk ? p?.getDuration?.() || 0 : a.duration, position = yk ? p?.getCurrentTime?.() || 0 : a.currentTime
       if (isFinite(duration) && duration > 0) ms.setPositionState({ duration, position: Math.min(Math.max(position, 0), duration), playbackRate: yk ? p?.getPlaybackRate?.() || 1 : a.playbackRate || 1 })
     } catch { /* unsupported or invalid state */ }
   }
   const api = useRef({ resume: () => {}, pause: () => {}, next: () => {}, prev: () => {}, seek: (_v: number) => {}, seekBy: (_d: number) => {} })
-  const pos = () => (isYt ? yt.current?.getCurrentTime?.() ?? time : audio.current!.currentTime)
-  api.current = { resume: () => { userPaused.current = false; if (isYt) yt.current?.playVideo?.(); else void audio.current!.play().catch(() => {}) }, pause: () => { userPaused.current = true; if (isYt) yt.current?.pauseVideo?.(); else audio.current!.pause() },
+  const pos = () => (usesAudioEl ? audio.current!.currentTime : (yt.current?.getCurrentTime?.() ?? time))
+  api.current = { resume: () => { userPaused.current = false; if (usesAudioEl) void audio.current!.play().catch(() => {}); else yt.current?.playVideo?.() }, pause: () => { userPaused.current = true; if (usesAudioEl) audio.current!.pause(); else yt.current?.pauseVideo?.() },
     next: () => void next(), prev, seek, seekBy: (d) => seek(Math.max(0, Math.min(dur || 1e9, pos() + d))) }
   useEffect(() => { // metadata + artwork on every track change; upgrades to the highest-resolution cover once it is known
     const ms = 'mediaSession' in navigator ? navigator.mediaSession : null; if (!ms || !cur) return
@@ -251,9 +284,9 @@ export function usePlayer(ytKey: string, area: string) {
     const v = () => {
       const a = audio.current!, c = curRef.current
       if (document.hidden) { hiddenAt.current = Date.now(); wasPlaying.current = live(c); return }
-      if (!c || c.kind === 'local') { setTime(a.currentTime); setDur(isFinite(a.duration) ? a.duration : 0); setPlaying(!a.paused && !!c) } else setPlaying(yt.current?.getPlayerState?.() === 1)
+      if (!c || usesAudioEl) { setTime(a.currentTime); setDur(isFinite(a.duration) ? a.duration : 0); setPlaying(!a.paused && !!c) } else setPlaying(yt.current?.getPlayerState?.() === 1)
       if (c && wasPlaying.current && !userPaused.current && !live(c)) {
-        try { if (c.kind === 'yt') yt.current?.playVideo?.(); else void a.play().catch(() => {}) } catch { /* blocked */ }
+        try { if (c.kind === 'yt' && !ytStreamActive.current) yt.current?.playVideo?.(); else void a.play().catch(() => {}) } catch { /* blocked */ }
         setTimeout(() => { if (curRef.current?.id === c.id && !live(c)) setBgNote(screenOffNote(c)) }, 1200)
       }
       wasPlaying.current = false

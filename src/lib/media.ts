@@ -50,6 +50,51 @@ export async function ytFetch(q: string, key: string): Promise<{ items: Track[];
   } catch { return { items: [], error: 'Network error while searching YouTube.' } }
 }
 
+const STREAM_BASES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+]
+
+/** Fallback audio stream resolver when YouTube IFrame embedding is blocked inside WKWebView. */
+export async function fetchYtAudioStream(ytId: string): Promise<string | null> {
+  if (!ytId) return null
+  for (const base of STREAM_BASES) {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 5000)
+    try {
+      const res = await fetch(
+        base.includes('piped')
+          ? `${base}/streams/${encodeURIComponent(ytId)}`
+          : `${base}/api/v1/videos/${encodeURIComponent(ytId)}`,
+        { signal: ctrl.signal }
+      )
+      if (!res.ok) continue
+      const data = await res.json()
+
+      if (Array.isArray(data?.audioStreams) && data.audioStreams.length) {
+        const best = [...data.audioStreams]
+          .filter((s: any) => s?.url)
+          .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+        if (best?.url) return best.url
+      }
+
+      if (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length) {
+        const audioFmt = data.adaptiveFormats
+          .filter((f: any) => String(f?.type || f?.mimeType || '').includes('audio') && f?.url)
+          .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+        if (audioFmt?.url) return audioFmt.url
+      }
+    } catch {
+      // try next stream instance
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return null
+}
+
 // ---- track-reactive palette ----
 export type Pal = { mesh: string[]; h: number; tint: string; acc: string; glow: string; soft: string }
 const hueOf = (s: string) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h }
